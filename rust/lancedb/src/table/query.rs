@@ -1637,29 +1637,25 @@ async fn execute_namespace_query(
 }
 
 fn unsupported_namespace_fts_feature(query: &FtsQuery) -> Option<&'static str> {
+    fn unsupported_match(q: &MatchQuery) -> Option<&'static str> {
+        if q.last_as_prefix {
+            Some("last_as_prefix")
+        } else if q.document_granularity.is_some() {
+            Some("document_granularity")
+        } else if q.fuzziness.is_none() {
+            Some("automatic fuzziness")
+        } else {
+            None
+        }
+    }
+
     match query {
         FtsQuery::CombinedFields(_) => Some("CombinedFieldsQuery"),
-        FtsQuery::Match(match_query) => {
-            if match_query.document_granularity.is_some() {
-                Some("document_granularity")
-            } else if match_query.fuzziness.is_none() {
-                Some("automatic fuzziness")
-            } else {
-                None
-            }
-        }
+        FtsQuery::Match(q) => unsupported_match(q),
         FtsQuery::Phrase(phrase_query) => phrase_query
             .document_granularity
             .map(|_| "document_granularity"),
-        FtsQuery::MultiMatch(multi_match) => multi_match.match_queries.iter().find_map(|q| {
-            if q.document_granularity.is_some() {
-                Some("document_granularity")
-            } else if q.fuzziness.is_none() {
-                Some("automatic fuzziness")
-            } else {
-                None
-            }
-        }),
+        FtsQuery::MultiMatch(q) => q.match_queries.iter().find_map(unsupported_match),
         FtsQuery::Boost(boost) => unsupported_namespace_fts_feature(&boost.positive)
             .or_else(|| unsupported_namespace_fts_feature(&boost.negative)),
         FtsQuery::Boolean(boolean) => boolean
@@ -1690,6 +1686,7 @@ fn namespace_fts_query(fts: &FullTextSearchQuery) -> Result<Box<QueryTableReques
             operator,
             prefix_length,
             document_granularity,
+            last_as_prefix: false,
         }) if *boost == 1.0
             && *fuzziness == Some(0)
             && *max_expansions == 50
@@ -2552,6 +2549,10 @@ mod tests {
         for (fts_query, expected_feature) in [
             (FtsQuery::CombinedFields(combined), "CombinedFieldsQuery"),
             (FtsQuery::Boolean(nested_combined), "CombinedFieldsQuery"),
+            (
+                FtsQuery::Match(MatchQuery::new("hel".to_string()).with_last_as_prefix(true)),
+                "last_as_prefix",
+            ),
             (FtsQuery::Match(match_auto_fuzz), "automatic fuzziness"),
             (FtsQuery::Boolean(nested_auto_fuzz), "automatic fuzziness"),
             (FtsQuery::Match(match_granularity), "document_granularity"),
