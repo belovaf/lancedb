@@ -17,9 +17,10 @@ import urllib.request
 import weakref
 import logging
 from functools import wraps
-from typing import Callable, List, Union
+from typing import Callable, List, Optional, Union
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from ..dependencies import pandas as pd
 from ..util import attempt_import_or_raise
@@ -206,8 +207,8 @@ def weak_lru(maxsize=128):
 
     Each live instance gets its own cache of up to ``maxsize`` results, so
     different instances never evict each other's entries. Instances that compare
-    equal share one cache. A cache is dropped when its instance is garbage
-    collected, so memory usage stays bounded.
+    equal share one cache. A cache is dropped when the last instance sharing
+    it is garbage collected, so memory usage stays bounded.
 
     Parameters
     ----------
@@ -235,22 +236,73 @@ def weak_lru(maxsize=128):
     """
 
     def wrapper(func):
-        caches = weakref.WeakKeyDictionary()
-        lock = threading.Lock()
+        # Buckets keep unequal objects with colliding hashes in separate groups.
+        groups = {}
+        lock = threading.RLock()
+
+        class InstanceKey:
+            # Each group has a separate LRU. Its instance key must stay equal
+            # even after the caller that first populated an entry is collected.
+            def __init__(self, instance):
+                self.ref = weakref.ref(instance)
+
+            def __hash__(self):
+                return 0
+
+            def __eq__(self, other):
+                return isinstance(other, InstanceKey)
+
+        class CacheGroup:
+            def __init__(self):
+                self.members = {}
+
+                @functools.lru_cache(maxsize)
+                def cached(key, *a, **kw):
+                    return func(key.ref(), *a, **kw)
+
+                self.cache = cached
+
+            def matches(self, instance):
+                # Compare live members by value; weak references are tracked
+                # by identity so equal instances can have separate lifetimes.
+                return any(
+                    (other := ref()) is not None
+                    and (other is instance or other == instance)
+                    for ref in tuple(self.members.values())
+                )
+
+            def add(self, instance, instance_hash):
+                identity = id(instance)
+                if identity in self.members:
+                    return
+
+                def remove(ref):
+                    with lock:
+                        if self.members.get(identity) is ref:
+                            del self.members[identity]
+                            if not self.members:
+                                bucket = groups[instance_hash]
+                                bucket.remove(self)
+                                if not bucket:
+                                    del groups[instance_hash]
+
+                self.members[identity] = weakref.ref(instance, remove)
 
         @functools.wraps(func)
         def inner(self, *args, **kwargs):
+            instance_hash = hash(self)
             with lock:
-                cache = caches.get(self)
-                if cache is None:
-
-                    @functools.lru_cache(maxsize)
-                    def _func(_self_ref, *a, **kw):
-                        return func(_self_ref(), *a, **kw)
-
-                    caches[self] = _func
-                    cache = _func
-            return cache(weakref.ref(self), *args, **kwargs)
+                for group in tuple(groups.get(instance_hash, ())):
+                    if group.matches(self):
+                        break
+                else:
+                    group = CacheGroup()
+                # A weakref callback may empty a bucket during lookup.
+                bucket = groups.setdefault(instance_hash, [])
+                if group not in bucket:
+                    bucket.append(group)
+                group.add(self, instance_hash)
+            return group.cache(InstanceKey(self), *args, **kwargs)
 
         return inner
 
@@ -259,6 +311,13 @@ def weak_lru(maxsize=128):
 
 class RetryStopped(Exception):
     """Raised instead of retrying once the `stop` event of the retry loop is set."""
+
+
+def _wait_for_retry(delay: float, stop: threading.Event | None) -> None:
+    if stop is None:
+        time.sleep(delay)
+    else:
+        stop.wait(delay)
 
 
 def retry_with_exponential_backoff(
@@ -295,8 +354,8 @@ def retry_with_exponential_backoff(
         max_delay (float): Maximum delay between two attempts, in seconds
             (default is 60).
         do_not_retry: Optional predicate for additional permanent failures.
-        stop: Optional event that cancels the remaining retries. Once it is set,
-            `RetryStopped` is raised instead of trying again.
+        stop: Optional event that interrupts backoff and cancels remaining retries.
+            Once it is set, `RetryStopped` is raised instead of trying again.
 
     Returns:
         function: The decorated function.
@@ -339,7 +398,7 @@ def retry_with_exponential_backoff(
                     num_retries,
                     max_retries,
                 )
-                time.sleep(sleep_for)
+                _wait_for_retry(sleep_for, stop)
                 if stop is not None and stop.is_set():
                     raise RetryStopped from e
 
@@ -375,7 +434,9 @@ def _get_http_status(error: Exception):
     ]
     response = getattr(error, "response", None)
     if isinstance(response, dict):
-        candidates.append(response.get("ResponseMetadata", {}).get("HTTPStatusCode"))
+        metadata = response.get("ResponseMetadata")
+        if isinstance(metadata, dict):
+            candidates.append(metadata.get("HTTPStatusCode"))
     else:
         candidates.append(getattr(response, "status_code", None))
     candidates.append(getattr(error, "code", None))
@@ -426,11 +487,23 @@ def _is_non_retryable_error(error: Exception) -> bool:
     # AWS reports throttling with a 400 status; the error code tells them apart.
     response = getattr(error, "response", None)
     if isinstance(response, dict):
-        aws_code = str(response.get("Error", {}).get("Code", ""))
-        if aws_code.startswith(_RETRYABLE_AWS_ERROR_CODES):
+        details = response.get("Error")
+        if isinstance(details, dict) and str(details.get("Code", "")).startswith(
+            _RETRYABLE_AWS_ERROR_CODES
+        ):
             return False
 
     return True
+
+
+def _file_uri_to_path(parsed: urllib.parse.ParseResult) -> str:
+    """Decode the local path or retain the authority of a Windows UNC path."""
+    path = parsed.path
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        if os.name != "nt":
+            raise ValueError("file URI authority must be localhost on POSIX")
+        path = f"//{parsed.netloc}{path}"
+    return urllib.request.url2pathname(path)
 
 
 _DEFAULT_IMAGE_DOWNLOAD_TIMEOUT = 10.0
@@ -560,6 +633,41 @@ def api_key_not_found_help(provider):
     raise MissingApiKeyError(
         f"Please set the {provider.upper()}_API_KEY environment variable."
     )
+
+
+def _is_arrow_binary_type(arrow_type: pa.DataType) -> bool:
+    return (
+        pa.types.is_binary(arrow_type)
+        or pa.types.is_large_binary(arrow_type)
+        or pa.types.is_fixed_size_binary(arrow_type)
+    )
+
+
+def _arrow_binary_valid_indices(
+    inputs: Union[pa.Array, pa.ChunkedArray], *, skip_empty: bool = False
+) -> Optional[List[int]]:
+    if skip_empty and not pa.types.is_fixed_size_binary(inputs.type):
+        # fill_null(..., False) avoids pc.all ignoring nulls and returning True.
+        non_empty = pc.fill_null(pc.greater(pc.binary_length(inputs), 0), False)
+        if bool(pc.all(non_empty).as_py()):
+            return None
+        return np.flatnonzero(non_empty.to_numpy(zero_copy_only=False)).tolist()
+    if skip_empty and inputs.type.byte_width == 0:
+        return []
+    if inputs.null_count == 0:
+        return None
+    return np.flatnonzero(pc.is_valid(inputs).to_numpy(zero_copy_only=False)).tolist()
+
+
+def _take_arrow_binary_slice(
+    inputs: Union[pa.Array, pa.ChunkedArray],
+    present: Optional[List[int]],
+    start: int,
+    stop: int,
+) -> List[bytes]:
+    if present is None:
+        return inputs.slice(start, stop - start).to_pylist()
+    return [inputs[present[i]].as_py() for i in range(start, stop)]
 
 
 def is_flash_attn_2_available():

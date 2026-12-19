@@ -137,7 +137,13 @@ class _BedrockEmbeddingFunction(EmbeddingFunction):
             lambda start, stop: embed_batch([values[i] for i in valid[start:stop]]),
             failed,
         )
+        width = len(vectors[0])
         for i, vector in zip(valid, vectors):
+            if len(vector) != width:
+                raise ValueError(
+                    f"Bedrock returned an embedding of length {len(vector)} "
+                    f"at index {i}, expected {width}"
+                )
             embeddings[i] = vector
         return embeddings
 
@@ -288,9 +294,6 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
         self, texts: TEXT, *args, **kwargs
     ) -> List[List[float]]:
         texts = self.sanitize_input(texts)
-        # assume source input type if not passed by `compute_query_embeddings`
-        kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
-
         return self.generate_embeddings(texts, **kwargs)
 
     # Retry each Bedrock request rather than the whole call, so a transient
@@ -328,10 +331,12 @@ class BedRockText(_BedrockEmbeddingFunction, TextEmbeddingFunction):
             to Bedrock (which rejects empty ``inputText``); their entry is None.
         """
         values = [
-            None if isinstance(text, str) and not text else text for text in texts
+            None if isinstance(text, str) and not text else text
+            for text in self.sanitize_input(texts)
         ]
         failed = threading.Event()
         if self.name.split(".")[0] == "cohere":
+            kwargs["input_type"] = kwargs.get("input_type") or self.source_input_type
             batch_size = (
                 _COHERE_MAX_TEXTS
                 if self.batch_size is None

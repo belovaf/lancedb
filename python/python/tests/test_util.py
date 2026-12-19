@@ -382,6 +382,41 @@ def test_value_to_sql_numpy_timedelta_overflow(count):
         value_to_sql(np.timedelta64(count, "D"))
 
 
+def test_update_long_pandas_timedelta(tmp_path):
+    pd = pytest.importorskip("pandas", minversion="2.0")
+    seconds = 10_000_000_000
+    table = lancedb.connect(tmp_path).create_table(
+        "periods", pa.table({"elapsed": pa.array([0], pa.duration("s"))})
+    )
+    table.update(values={"elapsed": pd.Timedelta(np.timedelta64(seconds, "s"))})
+    assert table.to_arrow()["elapsed"][0].value == seconds
+
+
+@pytest.mark.parametrize(
+    "unit, tz, ticks",
+    [
+        ("s", None, 253_402_300_800),  # 10000-01-01
+        ("ms", "UTC", -62_167_219_200_000),  # 0000-01-01
+        ("us", "Europe/Paris", 253_402_300_799_999_999),  # 9999-12-31 in UTC
+    ],
+)
+def test_update_arrow_timestamp_outside_datetime_range(unit, tz, ticks):
+    db = lancedb.connect("memory://")
+    dtype = pa.timestamp(unit, tz)
+    table = db.create_table("timestamps", pa.table({"ts": pa.array([0], dtype)}))
+    table.update(values={"ts": pa.scalar(ticks, dtype)})
+    assert table.to_arrow()["ts"][0].value == ticks
+
+
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+def test_update_pre_epoch_timestamp_to_seconds(unit):
+    db = lancedb.connect("memory://")
+    data = pa.table({"ts": pa.array([0], pa.timestamp("s"))})
+    table = db.create_table("timestamps", data)
+    table.update(values={"ts": pa.scalar(-1, pa.timestamp(unit))})
+    assert table.to_arrow()["ts"][0].value == -1
+
+
 def test_value_to_sql_keeps_nanoseconds(tmp_path):
     # Arrow scalars and pandas.Timedelta values can hold nanoseconds, which a
     # Python timedelta or time would round to microseconds.
