@@ -698,29 +698,40 @@ function holdsList(type: DataType): boolean {
   );
 }
 
-/** True for a type that holds a list or a Bool at any depth. */
+/** True for a type whose Arrow builder inputs need validation. */
 function holdsCheckedValues(type: DataType): boolean {
   return (
     holdsList(type) ||
     DataType.isBool(type) ||
+    DataType.isTimestamp(type) ||
+    DataType.isDate(type) ||
     (type.children ?? []).some((child) => holdsCheckedValues(child.type))
   );
 }
 
 /**
  * Throws if a list value is a string, number, boolean or bigint, or a Bool
- * value is a string, also inside lists, structs and maps.  Arrow's list
+ * value is a string, or a date or timestamp cannot be stored in its column.
+ * Checks also apply inside lists, structs and maps. Arrow's list
  * builder reads any value by length and index, so it would store "abc" as
  * ["a", "b", "c"] and a number or boolean as an empty list.  Its Bool builder
  * stores every string, "true" included, as false.
  */
-function checkListAndBoolValues(
+function checkArrowBuilderValues(
   value: unknown,
   type: DataType,
   column: string | undefined,
   row: number,
 ): void {
   if (value === null || value === undefined) return;
+  if (DataType.isTimestamp(type)) {
+    checkedTimestampTicks(value, type);
+    return;
+  }
+  if (DataType.isDate(type)) {
+    checkedDateTicks(value, type);
+    return;
+  }
   if (DataType.isBool(type)) {
     if (typeof value === "string" || value instanceof String) {
       const name = column === undefined ? "" : ` for column '${column}'`;
@@ -757,7 +768,7 @@ function checkListAndBoolValues(
     const child = type.children[0].type;
     if (!holdsCheckedValues(child)) return;
     for (const item of value as ArrayLike<unknown> & Iterable<unknown>) {
-      checkListAndBoolValues(item, child, column, row);
+      checkArrowBuilderValues(item, child, column, row);
     }
   } else if (DataType.isStruct(type)) {
     if (typeof value !== "object") return;
@@ -770,7 +781,7 @@ function checkListAndBoolValues(
         : isPlainMap(value)
           ? value.get(child.name)
           : (value as Record<string, unknown>)[child.name];
-      checkListAndBoolValues(field, child.type, column, row);
+      checkArrowBuilderValues(field, child.type, column, row);
     }
   } else if (DataType.isMap(type)) {
     if (typeof value !== "object") return;
@@ -779,8 +790,8 @@ function checkListAndBoolValues(
       ? Array.from(value)
       : Object.entries(value);
     for (const [k, v] of entries) {
-      checkListAndBoolValues(k, key.type, column, row);
-      checkListAndBoolValues(v, item.type, column, row);
+      checkArrowBuilderValues(k, key.type, column, row);
+      checkArrowBuilderValues(v, item.type, column, row);
     }
   }
 }
@@ -822,7 +833,7 @@ function vectorFromArray(
     !(DataType.isFixedSizeList(type) && DataType.isFloat(type.valueType))
   ) {
     for (const [row, value] of (data as unknown[]).entries()) {
-      checkListAndBoolValues(value, type, column, row);
+      checkArrowBuilderValues(value, type, column, row);
     }
   }
   // Workaround for: https://github.com/apache/arrow/issues/45862
@@ -937,11 +948,18 @@ export class MakeArrowTableOptions {
  *
  * A `Date` is rounded down to the unit of its timestamp column, including dates
  * before 1970.  For example, a column in seconds drops the milliseconds.
+ * Timestamp ticks must fit in a signed 64-bit integer. If row data passed to
+ * `createTable`, `add`, or `mergeInsert` exceeds that range, conversion throws
+ * a `RangeError`. Choose a coarser timestamp unit in the table schema when you
+ * need a wider date range and can accept less precision.
  *
  * A date column takes a `Date` or integer epoch milliseconds (a date64 column
  * also a `bigint`); a date32 column keeps the UTC day of the value.  Other
  * values, such as a string or an Invalid Date, are rejected instead of being
- * stored as 1970-01-01.
+ * stored as 1970-01-01. The same validation applies inside maps, including
+ * checks for values outside the date column's storage range. Convert date
+ * strings to valid `Date` values before passing rows to `createTable`,
+ * `add`, or `mergeInsert`.
  *
  * Integer, time and duration columns of any width accept both `number` and
  * `bigint` values, also inside lists, maps and structs.  Float columns accept
@@ -1552,6 +1570,42 @@ function holdsTimestamps(type: DataType): type is Timestamp | Date_ | List {
 
 const MILLIS_PER_DAY = 86_400_000;
 
+/** Convert and range-check a date before either Arrow writer stores it. */
+function checkedDateTicks(value: unknown, type: Date_): number | bigint {
+  const days = type.unit === DateUnit.DAY;
+  let millis: number | bigint;
+  if (utilTypes.isDate(value)) {
+    millis = value.getTime();
+    if (Number.isNaN(millis)) {
+      throw new Error("Cannot store an Invalid Date in a date column");
+    }
+  } else if (typeof value === "number" && Number.isInteger(value)) {
+    millis = value;
+  } else if (typeof value === "bigint" && !days) {
+    millis = value;
+  } else {
+    const shown =
+      typeof value === "string" ? JSON.stringify(value) : String(value);
+    throw new Error(
+      `Cannot store ${shown} in a date column: expected a Date or ` +
+        "integer epoch milliseconds",
+    );
+  }
+  if (days) {
+    const day = Math.floor((millis as number) / MILLIS_PER_DAY);
+    if (day < -(2 ** 31) || day >= 2 ** 31) {
+      throw new Error(`Date ${millis} ms is out of range for a date32 column`);
+    }
+    return day;
+  }
+
+  const ms = BigInt(millis);
+  if (ms !== BigInt.asIntN(64, ms)) {
+    throw new Error(`Date ${ms} ms is out of range for a date64 column`);
+  }
+  return ms;
+}
+
 /**
  * Build a date vector by writing the days (date32) or milliseconds (date64)
  * directly.
@@ -1576,38 +1630,11 @@ function makeDateVector(values: unknown[], type: Date_): Vector {
       validity.push(false);
       continue;
     }
-    let millis: number | bigint;
-    if (utilTypes.isDate(value)) {
-      millis = value.getTime();
-      if (Number.isNaN(millis)) {
-        throw new Error("Cannot store an Invalid Date in a date column");
-      }
-    } else if (typeof value === "number" && Number.isInteger(value)) {
-      millis = value;
-    } else if (typeof value === "bigint" && !days) {
-      millis = value;
+    const ticks = checkedDateTicks(value, type);
+    if (data instanceof Int32Array) {
+      data[i] = ticks as number;
     } else {
-      const shown =
-        typeof value === "string" ? JSON.stringify(value) : String(value);
-      throw new Error(
-        `Cannot store ${shown} in a date column: expected a Date or ` +
-          "integer epoch milliseconds",
-      );
-    }
-    if (days) {
-      const day = Math.floor((millis as number) / MILLIS_PER_DAY);
-      if (day < -(2 ** 31) || day >= 2 ** 31) {
-        throw new Error(
-          `Date ${millis} ms is out of range for a date32 column`,
-        );
-      }
-      data[i] = day;
-    } else {
-      const ms = BigInt(millis);
-      if (ms !== BigInt.asIntN(64, ms)) {
-        throw new Error(`Date ${ms} ms is out of range for a date64 column`);
-      }
-      data[i] = ms;
+      data[i] = ticks as bigint;
     }
     validity.push(true);
   }
@@ -1638,6 +1665,49 @@ function millisToTimestampUnit(millis: number, unit: TimeUnit): bigint {
   }
 }
 
+/** Check the range of a timestamp before a signed 64-bit write can wrap it. */
+function checkTimestampRange(ticks: bigint, type: Timestamp): void {
+  if (ticks !== BigInt.asIntN(64, ticks)) {
+    throw new RangeError(
+      `Timestamp value ${ticks} is out of range for ${type}`,
+    );
+  }
+}
+
+/** Return exact ticks for values the signed writer supports directly. */
+function checkedTimestampTicks(
+  value: unknown,
+  type: Timestamp,
+): bigint | undefined {
+  let ticks: bigint;
+  if (utilTypes.isDate(value)) {
+    const time = value.getTime();
+    if (Number.isNaN(time)) {
+      throw new Error("Cannot store an Invalid Date in a timestamp column");
+    }
+    ticks = millisToTimestampUnit(time, type.unit);
+  } else if (typeof value === "bigint" && type.unit === TimeUnit.MILLISECOND) {
+    ticks = value;
+  } else if (typeof value === "number" && Number.isInteger(value)) {
+    ticks = millisToTimestampUnit(value, type.unit);
+  } else {
+    // Fractional milliseconds go through Arrow's builder. Only its microsecond
+    // and nanosecond conversions can overflow for a finite fractional number.
+    if (typeof value === "number" && Number.isFinite(value)) {
+      if (
+        type.unit === TimeUnit.MICROSECOND ||
+        type.unit === TimeUnit.NANOSECOND
+      ) {
+        const scale = type.unit === TimeUnit.MICROSECOND ? 1_000 : 1_000_000;
+        checkTimestampRange(BigInt(Math.trunc(value * scale)), type);
+      }
+    }
+    return undefined;
+  }
+  checkTimestampRange(ticks, type);
+  return ticks;
+}
+
 /**
  * Build a timestamp vector by writing the 64-bit values directly.
  *
@@ -1660,30 +1730,22 @@ function makeSignedTimestampVector(
 ): Vector | undefined {
   const data = new BigInt64Array(values.length);
   const validity: boolean[] = [];
+  let useArrowBuilder = false;
   for (const [i, value] of values.entries()) {
     if (value === null || value === undefined) {
       validity.push(false);
       continue;
     }
-    if (utilTypes.isDate(value)) {
-      const time = value.getTime();
-      if (Number.isNaN(time)) {
-        // Arrow 15 would store 1970-01-01; newer versions throw a BigInt
-        // conversion error that does not name the cause.
-        throw new Error("Cannot store an Invalid Date in a timestamp column");
-      }
-      data[i] = millisToTimestampUnit(time, type.unit);
-    } else if (
-      typeof value === "bigint" &&
-      type.unit === TimeUnit.MILLISECOND
-    ) {
-      data[i] = value;
-    } else if (typeof value === "number" && Number.isInteger(value)) {
-      data[i] = millisToTimestampUnit(value, type.unit);
-    } else {
-      return undefined;
+    const ticks = checkedTimestampTicks(value, type);
+    if (ticks === undefined) {
+      useArrowBuilder = true;
+      continue;
     }
+    data[i] = ticks;
     validity.push(true);
+  }
+  if (useArrowBuilder) {
+    return undefined;
   }
   const nullCount = validity.filter((valid) => !valid).length;
   return arrowMakeVector(

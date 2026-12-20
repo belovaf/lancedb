@@ -13,12 +13,13 @@ import re
 import sys
 import warnings
 from collections.abc import Sequence
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from functools import singledispatch
 from typing import Tuple, Union, Optional, Any, List
 from urllib.parse import urlparse
+from uuid import UUID
 
 import numpy as np
 import pyarrow as pa
@@ -331,6 +332,15 @@ def _is_nested_vector_element(value: Any) -> bool:
     )
 
 
+def _is_variable_vector_list(dtype: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_list_view(dtype)
+        or pa.types.is_large_list_view(dtype)
+    )
+
+
 def _validate_query_vector(query: Any) -> None:
     """Reject empty vector inputs before vector-column inference or execution."""
     if isinstance(query, (list, tuple)):
@@ -358,7 +368,11 @@ def _validate_query_vector(query: Any) -> None:
         dtype = _unwrap_rank1_tensor_type(query.type)
         if pa.types.is_fixed_size_list(dtype) and dtype.list_size == 0:
             raise ValueError("Query vector must not be empty")
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if pa.types.is_list_view(dtype) or pa.types.is_large_list_view(dtype):
+            # PyArrow 16 has no list_value_length kernel for views.
+            if any(row.is_valid and len(row) == 0 for row in query):
+                raise ValueError("Query vector must not be empty")
+        elif pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
             import pyarrow.compute as pc
 
             if pc.any(pc.equal(pc.list_value_length(query), 0)).as_py():
@@ -394,7 +408,7 @@ def _query_vector_dim(query: Optional[Any]) -> Optional[int]:
         dtype = _unwrap_rank1_tensor_type(query.type)
         if pa.types.is_fixed_size_list(dtype):
             return dtype.list_size
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype):
+        if _is_variable_vector_list(dtype):
             first = query[0].as_py()
             return len(first) if first is not None else None
         return len(query)
@@ -500,6 +514,13 @@ def _(value: Union[bytes, bytearray, memoryview]):
     return f"X'{binascii.hexlify(bytes(value)).decode()}'"
 
 
+@value_to_sql.register(UUID)
+def _(value: UUID):
+    # Ingestion stores a UUID as FixedSizeBinary(16). The cast makes a string column
+    # raise instead of storing the raw bytes as text.
+    return f"arrow_cast({value_to_sql(value.bytes)}, 'FixedSizeBinary(16)')"
+
+
 @value_to_sql.register(int)
 def _(value: int):
     # int() first: str() of an int-valued Enum member is its name, e.g. "P.HIGH".
@@ -547,6 +568,10 @@ def _(value: datetime):
     # pandas.NaT is a datetime instance, and the only one not equal to itself.
     if value != value:
         return value_to_sql(None)
+    offset = value.utcoffset()
+    if offset is not None and offset % timedelta(minutes=1):
+        # Arrow's timestamp parser accepts offsets only in whole minutes.
+        value = value.astimezone(timezone.utc)
     return f"'{value.isoformat()}'"
 
 
@@ -657,7 +682,8 @@ def _(value: pa.TimestampScalar):
 
 
 @value_to_sql.register(pa.DictionaryScalar)
-def _(value: pa.DictionaryScalar):
+@value_to_sql.register(pa.RunEndEncodedScalar)
+def _(value: Union[pa.DictionaryScalar, pa.RunEndEncodedScalar]):
     # Decode to an Arrow scalar so the typed serializers keep its precision.
     return value_to_sql(value.value if value.is_valid else None)
 

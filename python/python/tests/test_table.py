@@ -1059,44 +1059,55 @@ def test_iterator_keeps_list_view_values(mem_db: DBConnection, operation, view):
     assert table.to_arrow()["items"].to_pylist() == [[1], [2, 3]]
 
 
-@pytest.mark.parametrize("operation", ["add", "create", "merge"])
+@pytest.mark.parametrize("operation", ["add", "create", "create_inferred", "merge"])
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
+@pytest.mark.parametrize("view_first", [False, True])
 def test_iterator_keeps_list_view_values_without_null_inference(
-    mem_db, operation, view
+    mem_db, operation, view, view_first
 ):
     schema = pa.schema([("id", pa.int64()), ("items", pa.list_(pa.int64()))])
-    first = pa.record_batch({"id": [1], "items": [[1]]})
-    second = pa.record_batch(
+    plain = pa.record_batch({"id": [1], "items": [[1]]})
+    viewed = pa.record_batch(
         {"id": [2, 3], "items": pa.array([[2, 3], [4]], type=view(pa.int64()))}
     )
+    batches = iter([viewed, plain] if view_first else [plain, viewed])
     if operation == "create":
-        table = mem_db.create_table("t", iter([first, second]), schema=schema)
+        table = mem_db.create_table("t", batches, schema=schema)
+    elif operation == "create_inferred":
+        table = mem_db.create_table("t", batches)
     else:
         table = mem_db.create_table("t", schema=schema)
         if operation == "add":
-            table.add(iter([first, second]))
+            table.add(batches)
         else:
-            table.merge_insert("id").when_not_matched_insert_all().execute(
-                iter([first, second])
-            )
+            table.merge_insert("id").when_not_matched_insert_all().execute(batches)
     assert table.to_arrow().sort_by("id")["items"].to_pylist() == [[1], [2, 3], [4]]
 
 
 @pytest.mark.parametrize("view", [pa.list_view, pa.large_list_view])
 @pytest.mark.parametrize("operation", ["add", "create", "merge"])
-def test_list_view_batch_rejects_later_struct_child(mem_db, view, operation):
+@pytest.mark.parametrize("view_first", [False, True])
+def test_list_view_batch_rejects_later_struct_child(
+    mem_db, view, operation, view_first
+):
     a = pa.struct([("a", pa.int64())])
     ab = pa.struct([("a", pa.int64()), ("b", pa.int64())])
     schema = pa.schema(
         [("id", pa.int64()), ("items", pa.list_(pa.int64())), ("point", ab)]
     )
+    view_type = view(pa.int64())
+    list_type = pa.list_(pa.int64())
     first = pa.record_batch(
-        {"id": [1], "items": [[0]], "point": pa.array([{"a": 10}], type=a)}
+        {
+            "id": [1],
+            "items": pa.array([[0]], type=view_type if view_first else list_type),
+            "point": pa.array([{"a": 10}], type=a),
+        }
     )
     second = pa.record_batch(
         {
             "id": [2, 3],
-            "items": pa.array([[1], [2]], type=view(pa.int64())),
+            "items": pa.array([[1], [2]], type=list_type if view_first else view_type),
             "point": pa.array([{"a": 20, "b": 200}, {"a": 30, "b": 300}], type=ab),
         }
     )
@@ -10258,16 +10269,18 @@ async def test_async_search_parses_embedding_functions_off_loop(
         text: str = func.SourceField()
         vector: Vector(func.ndims()) = func.VectorField()
 
-    table = await mem_db_async.create_table(
-        f"embed_parse_executor_{query_type}", schema=Schema
-    )
+    table_name = f"embed_parse_executor_{query_type}"
+    table = await mem_db_async.create_table(table_name, schema=Schema)
     await table.add([{"text": "hello world"}])
 
+    # Open a fresh table handle so search() restores the embedding function
+    # instead of reusing the instance already cached by table.add().
+    reopened = await mem_db_async.open_table(table_name)
     init_threads.clear()
     loop_ident = threading.get_ident()
 
     rows = (
-        await (await table.search("a query string", query_type=query_type))
+        await (await reopened.search("a query string", query_type=query_type))
         .limit(1)
         .to_list()
     )
@@ -10278,10 +10291,22 @@ async def test_async_search_parses_embedding_functions_off_loop(
     assert ident != loop_ident
     assert name.startswith("lancedb-embedding")
 
+    # A second search on the same handle reuses the cached function.
+    init_threads.clear()
+    rows = (
+        await (await reopened.search("a query string", query_type=query_type))
+        .limit(1)
+        .to_list()
+    )
+    assert len(rows) == 1
+    assert init_threads == []
+
+    # Open another fresh handle to verify restoration failures propagate off-loop.
+    failing = await mem_db_async.open_table(table_name)
     init_threads.clear()
     fail_init = True
     with pytest.raises(RuntimeError, match="boom during embedding init"):
-        await table.search("a query string", query_type=query_type)
+        await failing.search("a query string", query_type=query_type)
     assert len(init_threads) == 1
     assert init_threads[0][0] != loop_ident
     assert init_threads[0][1].startswith("lancedb-embedding")

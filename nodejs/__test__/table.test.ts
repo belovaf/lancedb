@@ -850,6 +850,76 @@ describe.each(arrowVersions)(
       expect(await found()).toBe(2);
     });
 
+    it("rejects timestamp overflow in map values during createTable", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "events",
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                new arrow.Field("value", new arrow.TimestampNanosecond(), true),
+              ]),
+              false,
+            ),
+            false,
+          ),
+          true,
+        ),
+      ]);
+
+      await expect(
+        db.createTable(
+          "map_timestamp_overflow",
+          [{ events: new Map([["event", new Date("2500-01-01T00:00:00Z")]]) }],
+          { schema },
+        ),
+      ).rejects.toThrow(/out of range/);
+      expect(await db.tableNames()).not.toContain("map_timestamp_overflow");
+
+      const inRange = new Date("2025-01-01T00:00:00Z");
+      const table = await db.createTable(
+        "map_timestamp_in_range",
+        [{ events: new Map([["event", inRange]]) }],
+        { schema },
+      );
+      expect(await table.countRows()).toBe(1);
+    });
+
+    it("rejects invalid dates in map values during add", async () => {
+      const db = await connect(tmpDir.name);
+      const schema = new arrow.Schema([
+        new arrow.Field(
+          "events",
+          new arrow.Map_(
+            new arrow.Field(
+              "entries",
+              new arrow.Struct([
+                new arrow.Field("key", new arrow.Utf8(), false),
+                new arrow.Field("value", new arrow.DateDay(), true),
+              ]),
+              false,
+            ),
+            false,
+          ),
+          true,
+        ),
+      ]);
+      const row = (day: Date) => ({ events: new Map([["day", day]]) });
+      const table = await db.createTable(
+        "map_date_validation",
+        [row(new Date("2025-01-02T00:00:00Z"))],
+        { schema },
+      );
+
+      await expect(table.add([row(new Date("invalid"))])).rejects.toThrow(
+        /Invalid Date/,
+      );
+      expect(await table.countRows()).toBe(1);
+    });
+
     it("updates arrays containing SQL expressions through values", async () => {
       const db = await connect(tmpDir.name);
       const element = new arrow.Field("item", new arrow.Float64(), true);
@@ -6642,6 +6712,47 @@ describe("when dealing with table delta", () => {
       (await equal.deletedRowIds().schema()).fields.map((field) => field.name),
     ).toEqual(["_rowid"]);
     expect(await equal.listTransactions()).toEqual([]);
+  });
+
+  it("reads projected deleted rows from the checkpoint", async () => {
+    const conn = await connect(tmpDir.name);
+    const table = await conn.createTable(
+      "delta_deleted",
+      [
+        { id: 1, externalKey: "A", payload: "first" },
+        { id: 2, externalKey: "keep", payload: "second" },
+      ],
+      { storageOptions: stableRowIds },
+    );
+    await table.update({ where: "id = 1", values: { externalKey: "B" } });
+    await table.add([{ id: 3, externalKey: "new", payload: "third" }]);
+    await table.delete("id = 1 OR id = 3");
+    await table.dropColumns(["payload"]);
+    const delta = await table.delta(1n);
+    await table.delete("id = 2");
+
+    const projected = delta.deletedRows({
+      columns: ["payload", "externalKey"],
+    });
+    expect(
+      (await projected.schema()).fields.map((field) => field.name),
+    ).toEqual(["payload", "externalKey", "_rowid"]);
+    const rows = await readDelta(projected);
+    expect(deltaColumn(rows, "payload")).toEqual(["first"]);
+    expect(deltaColumn(rows, "externalKey")).toEqual(["A"]);
+    expect(deltaColumn(await readDelta(delta.deletedRows()), "id")).toEqual([
+      1,
+    ]);
+    const idsOnly = delta.deletedRows({ columns: [] });
+    expect((await idsOnly.schema()).fields.map((field) => field.name)).toEqual([
+      "_rowid",
+    ]);
+    expect(deltaColumn(await readDelta(idsOnly), "_rowid")).toEqual(
+      deltaColumn(await readDelta(delta.deletedRowIds()), "_rowid"),
+    );
+    await expect(
+      delta.deletedRows({ columns: ["missing"] }).schema(),
+    ).rejects.toThrow("not found in dataset version 1");
   });
 
   it("pins the visible target without moving checkout state", async () => {

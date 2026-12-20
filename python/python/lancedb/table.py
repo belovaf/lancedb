@@ -43,6 +43,7 @@ from lancedb.scannable import (
     Scannable,
     _check_no_added_children,
     _has_list_view,
+    _iterator_list_schema,
     _checked_batches,
     _check_reader_batch_types,
     _dataset_scanner_kwargs,
@@ -1709,7 +1710,15 @@ def _iterator_to_reader(
         resolve_null_hints=not defer_nulls,
         partial_merge=partial_merge,
     )
-    schema = first.schema
+    first_schema = first.schema
+    schema = _iterator_list_schema(
+        first_schema, target_schema if target_schema is not None else overwrite_schema
+    )
+    normalized_lists = schema is not first_schema
+    if normalized_lists:
+        first = pa.RecordBatchReader.from_batches(
+            schema, map(_without_list_views, first)
+        )
     resolved_nulls = False
     if target_schema is not None and not defer_nulls:
         resolved = _resolve_null_types(schema, target_schema)
@@ -1751,7 +1760,10 @@ def _iterator_to_reader(
         try:
             if resolved_nulls or (
                 not table.schema.equals(schema)
-                and any(_has_list_view(field.type) for field in table.schema)
+                and (
+                    normalized_lists
+                    or any(_has_list_view(field.type) for field in table.schema)
+                )
             ):
                 _check_no_added_children(table.schema, schema)
             if resolved_nulls or not table.schema.equals(schema):
@@ -4437,9 +4449,9 @@ class Table(ABC):
         >>> import lancedb # doctest: +SKIP
         >>> db = lancedb.connect("/data/lance") # doctest: +SKIP
         >>> img_table = db.open_table("images") # doctest: +SKIP
-        >>> img_table.search([1, 2, 3, 4], vector_column_name="vector") # doctest: +SKIP
+        >>> (img_table.search([1, 2, 3, 4], vector_column_name="vector")
         ...     .where("my_col != 7", prefilter=True)
-        ...     .to_pandas()
+        ...     .to_pandas())  # doctest: +SKIP
 
         Scalar indices can only speed up scans for basic filters using
         equality, comparison, range (e.g. ``my_col BETWEEN 0 AND 100``), and set
@@ -11971,31 +11983,43 @@ class AsyncTable:
                 return None, None
 
             metadata = schema.metadata
-            if metadata is not None and (
-                b"embedding_functions" in metadata or "embedding_functions" in metadata
-            ):
-                loop = asyncio.get_running_loop()
-                # Restoring embedding functions can instantiate model wrappers
-                # and load weights, so run it on the dedicated embedding
-                # executor instead of blocking the event loop.
-                funcs = await loop.run_in_executor(
-                    embedding_executor(),
-                    EmbeddingFunctionRegistry.get_instance().parse_functions,
-                    metadata,
+            configs = {
+                obj["vector_column"]: obj
+                for obj in _parse_embedding_function_metadata(metadata)
+            }
+            matched = _embedding_for_column(configs, vector_column_name)
+
+            def resolve_embedding() -> Optional[EmbeddingFunctionConfig]:
+                self._embedding_function_cache.retain(configs)
+                if matched is None:
+                    return None
+                function = self._embedding_function_cache.resolve(
+                    matched["vector_column"],
+                    matched["name"],
+                    matched["model"],
                 )
-            else:
-                funcs = {}
-            func = _embedding_for_column(funcs, vector_column_name)
+                return EmbeddingFunctionConfig(
+                    vector_column=matched["vector_column"],
+                    source_column=matched["source_column"],
+                    function=function,
+                )
+
+            loop = asyncio.get_running_loop()
+            # Restoring embedding functions (and pruning the shared cache) can
+            # wait on the cache lock while another search or write loads
+            # weights, so run both on the dedicated embedding executor instead
+            # of blocking the event loop.
+            func = await loop.run_in_executor(embedding_executor(), resolve_embedding)
             if func is None and query_type != "auto":
                 error = ValueError(
                     f"Column '{vector_column_name}' has no registered "
                     "embedding function."
                 )
-                if len(funcs) > 0:
+                if len(configs) > 0:
                     add_note(
                         error,
                         "Embedding functions are registered for columns: "
-                        f"{list(funcs.keys())}",
+                        f"{list(configs.keys())}",
                     )
                 else:
                     add_note(
@@ -14621,11 +14645,22 @@ class TableDelta:
             LOOP.run(self._async.upserted_rows(columns=columns))
         )
 
+    def deleted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> pa.RecordBatchReader:
+        """Stream checkpoint values of rows present at begin and absent at end.
+
+        Columns come from the begin snapshot, not the last version before
+        deletion. Omit ``columns`` for all user columns, or pass ``columns=[]``
+        for IDs alone. The reader appends ``_rowid`` to the requested columns.
+        """
+        return _record_batch_reader(LOOP.run(self._async.deleted_rows(columns=columns)))
+
     def deleted_row_ids(self) -> pa.RecordBatchReader:
         """Stream the ``_rowid`` values of rows deleted in the range.
 
-        Each batch carries one ``_rowid`` column of type ``uint64``. Deleted
-        rows are not reconstructed from earlier versions.
+        Each batch carries one ``_rowid`` column of type ``uint64``. To read
+        checkpoint values, use [deleted_rows][lancedb.table.TableDelta.deleted_rows].
         """
         return _record_batch_reader(LOOP.run(self._async.deleted_row_ids()))
 
@@ -14682,6 +14717,18 @@ class AsyncTableDelta:
         """Stream inserted and updated rows in ``(begin_version, end_version]``."""
         return AsyncRecordBatchReader(
             await self._inner.upserted_rows(columns=_delta_column_names(columns))
+        )
+
+    async def deleted_rows(
+        self, *, columns: Optional[Sequence[str]] = None
+    ) -> AsyncRecordBatchReader:
+        """Stream checkpoint values of rows present at begin and absent at end.
+
+        See [TableDelta.deleted_rows][lancedb.table.TableDelta.deleted_rows]
+        for projection and snapshot semantics.
+        """
+        return AsyncRecordBatchReader(
+            await self._inner.deleted_rows(columns=_delta_column_names(columns))
         )
 
     async def deleted_row_ids(self) -> AsyncRecordBatchReader:
