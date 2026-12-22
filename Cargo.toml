@@ -19,24 +19,24 @@ categories = ["database-implementations"]
 rust-version = "1.98.0"
 
 [workspace.dependencies]
-lance = { "version" = "=17.0.0-beta.2", default-features = false, "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-core = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-datagen = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-file = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-io = { "version" = "=17.0.0-beta.2", default-features = false, "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-io-ffi = { "version" = "=17.0.0-beta.2", default-features = false, "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-index = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-jsonb = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-linalg = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-namespace = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-namespace-impls = { "version" = "=17.0.0-beta.2", default-features = false, "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-table = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-table-runtime = { "version" = "=17.0.0-beta.2", default-features = false, "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-testing = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-datafusion = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-encoding = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lance-arrow = { "version" = "=17.0.0-beta.2", "rev" = "4440235489479cbfdb92b9551318c4e14321d39b", "git" = "https://github.com/belovaf/lance.git" }
-lancedb = { path = "rust/lancedb", version = "=0.43.0-beta.15", default-features = false }
+lance = { "version" = "=17.0.0-beta.3", default-features = false, "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-core = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-datagen = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-file = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-io = { "version" = "=17.0.0-beta.3", default-features = false, "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-io-ffi = { "version" = "=17.0.0-beta.3", default-features = false, "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-index = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-jsonb = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-linalg = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-namespace = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-namespace-impls = { "version" = "=17.0.0-beta.3", default-features = false, "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-table = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-table-runtime = { "version" = "=17.0.0-beta.3", default-features = false, "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-testing = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-datafusion = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-encoding = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lance-arrow = { "version" = "=17.0.0-beta.3", "rev" = "4a3ff48a876589239a2569b47d321dd8c8778c43", "git" = "https://github.com/lance-format/lance.git" }
+lancedb = { path = "rust/lancedb", version = "=0.43.0-beta.16", default-features = false }
 ahash = "0.8"
 anyhow = "1"
 # Note that this one does not include pyarrow
