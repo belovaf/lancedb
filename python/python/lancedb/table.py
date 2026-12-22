@@ -162,6 +162,7 @@ from .query import (
 )
 from .util import (
     _arrow_scalar_to_query_vector,
+    _format_field_path,
     _numpy_datetime_to_sql,
     _series_to_query_vector,
     _unwrap_rank1_tensor_type,
@@ -5683,6 +5684,16 @@ class Table(ABC):
 
         This can be used to delete a single row, many rows, all rows, or
         sometimes no rows (if your predicate matches nothing).
+
+        On an RTE-enabled table, deletes write tombstones to the RTE tier and
+        must address rows by primary key only (``pk = v``, ``pk IN (...)``,
+        ``(pk1, ...) IN ((...), ...)``, or ``pk1 = v1 AND ...``) on integer,
+        UTF-8, or boolean keys (ranges, ``OR``, and non-key predicates are
+        rejected). On Embedded RTE tables, memtable mode is required, any
+        sharding column must be part of the primary key,
+        ``DeleteResult.version`` is ``0`` (no new base version is committed;
+        do not pass it to ``checkout()``), and ``DeleteResult.num_deleted_rows``
+        counts the live rows removed.
 
         Parameters
         ----------
@@ -11439,7 +11450,12 @@ class AsyncTable:
             or empty dict if not configured.
         """
         schema = await self.schema()
-        return EmbeddingFunctionRegistry.get_instance().parse_functions(schema.metadata)
+        if not schema.metadata:
+            return {}
+        registry = EmbeddingFunctionRegistry.get_instance()
+        return await asyncio.get_running_loop().run_in_executor(
+            embedding_executor(), registry.parse_functions, schema.metadata
+        )
 
     async def count_rows(self, filter: Optional[Union[str, Expr]] = None) -> int:
         """
@@ -11460,7 +11476,8 @@ class AsyncTable:
             from lancedb.namespace import _count_via_namespace
 
             branch, version, guard, bounded = await self._capture_count_snapshot()
-            count = _count_via_namespace(
+            count = await asyncio.to_thread(
+                _count_via_namespace,
                 self._namespace_client,
                 self._namespace_path + [self.name],
                 sql,
@@ -12643,9 +12660,11 @@ class AsyncTable:
             else:
                 indices = await self.list_indices()
                 vector_query = await make_embedding(embedding_conf, query)
+                # list_indices() quotes a column name such as "page text".
+                source_column = embedding_conf.source_column
+                source_paths = (source_column, _format_field_path([source_column]))
                 if any(
-                    i.columns[0] == embedding_conf.source_column
-                    and i.index_type == "FTS"
+                    i.columns[0] in source_paths and i.index_type == "FTS"
                     for i in indices
                 ):
                     query_type = "hybrid"
@@ -12886,8 +12905,13 @@ class AsyncTable:
         else:
             pinned = getattr(query, "_namespace_pinned_version", None)
             branch, version, guard = await self._capture_snapshot_selectors(pinned)
-        reader = _execute_server_side_query(
-            self._namespace_client, table_id, query, branch=branch, version=version
+        reader = await asyncio.to_thread(
+            _execute_server_side_query,
+            self._namespace_client,
+            table_id,
+            query,
+            branch=branch,
+            version=version,
         )
         await self._validate_snapshot_branch_guard(guard)
         return reader
@@ -13024,6 +13048,16 @@ class AsyncTable:
         This can be used to delete a single row, many rows, all rows, or
         sometimes no rows (if your predicate matches nothing).
 
+        On an RTE-enabled table, deletes write tombstones to the RTE tier and
+        must address rows by primary key only (``pk = v``, ``pk IN (...)``,
+        ``(pk1, ...) IN ((...), ...)``, or ``pk1 = v1 AND ...``) on integer,
+        UTF-8, or boolean keys (ranges, ``OR``, and non-key predicates are
+        rejected). On Embedded RTE tables, memtable mode is required, any
+        sharding column must be part of the primary key,
+        ``DeleteResult.version`` is ``0`` (no new base version is committed;
+        do not pass it to ``checkout()``), and ``DeleteResult.num_deleted_rows``
+        counts the live rows removed.
+
         Parameters
         ----------
         where: str or :class:`~lancedb.expr.Expr`
@@ -13143,9 +13177,11 @@ class AsyncTable:
             for name, value in updates.items():
                 if isinstance(value, np.datetime64):
                     dtype = _resolve_column_type(schema, name)
-                    if dtype is not None and pa.types.is_timestamp(dtype):
+                    if dtype is not None and (
+                        pa.types.is_timestamp(dtype) or pa.types.is_date(dtype)
+                    ):
                         updates_sql[name] = _numpy_datetime_to_sql(
-                            value, target_unit=dtype.unit
+                            value, target_type=dtype
                         )
                         continue
                 updates_sql[name] = value_to_sql(value)
