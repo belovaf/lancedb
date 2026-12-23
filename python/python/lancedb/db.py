@@ -3865,6 +3865,7 @@ class AsyncConnection(object):
             metadata,
             on_bad_vectors,
             fill_value,
+            allow_batch_text_reuse=True,
         )
         validate_schema(schema)
 
@@ -4072,7 +4073,7 @@ class AsyncConnection(object):
             gpu_class=gpu_class,
             gpu_count=gpu_count,
         )
-        return AsyncMaterializedView(AsyncTable(inner))
+        return AsyncMaterializedView(AsyncTable(inner, session=self._session))
 
     async def create_materialized_view_async(
         self,

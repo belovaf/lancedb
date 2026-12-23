@@ -20,8 +20,10 @@
  * custom metadata, or any other header-based requirements. The provider is called
  * before each request to ensure fresh header values are always used.
  * Return a UUID as `x-request-id` to choose the request ID shown in errors and logs;
- * LanceDB Enterprise replaces values that are not UUIDs. Retried reads keep the first
- * ID, each write attempt asks the provider again, and SQL queries generate their own ID.
+ * LanceDB Enterprise replaces values that are not UUIDs. Retried reads and
+ * single-request adds keep the first request ID. On each add retry, the SDK
+ * calls the provider again to refresh other headers, including authorization.
+ * SQL queries generate their own request IDs.
  *
  * @example
  * Simple JWT token provider:
@@ -211,8 +213,11 @@ export class OAuthHeaderProvider extends HeaderProvider {
           throw new Error("Token fetcher did not return 'accessToken'");
         }
 
-        // Set expiration if provided
-        if (tokenData.expiresIn) {
+        // Set expiration if provided (0 / negative means already expired)
+        if (
+          typeof tokenData.expiresIn === "number" &&
+          Number.isFinite(tokenData.expiresIn)
+        ) {
           this._tokenExpiresAt = Date.now() / 1000 + tokenData.expiresIn;
         } else {
           // Token doesn't expire or expiration unknown
