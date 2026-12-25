@@ -931,7 +931,10 @@ pub async fn prune_sidecars(dataset: &Dataset, delete_unverified: bool) -> Resul
     let unmodified_since = (!delete_unverified)
         .then(|| chrono::Utc::now() - chrono::Duration::days(SIDECAR_UNVERIFIED_THRESHOLD_DAYS));
     let present: Vec<String> = match store
-        .read_dir_all(&dir, unmodified_since)
+        .list_with_options(
+            Some(&dir),
+            lance_io::storage::ListOptions::default().with_unmodified_since(unmodified_since),
+        )
         .try_collect::<Vec<_>>()
         .await
     {
