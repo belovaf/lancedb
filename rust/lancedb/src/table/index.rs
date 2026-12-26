@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The LanceDB Authors
 
-use std::sync::Arc;
+use std::{collections::HashMap, future::Future, sync::Arc};
+
+use arrow_array::StringArray;
+use lance::dataset::SnapshotIdentity;
 
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::InvertedIndexParams;
@@ -17,6 +20,60 @@ use super::{
 };
 
 impl Table {
+    /// Bind documents to a Utf8 key field with Arrow metadata
+    /// `lance:fts_source=key-v1` on an Embedded table.
+    ///
+    /// Returns an independent handle, preserving read-only pins. Use the
+    /// returned handle for subsequent writes and reads. It observes its own
+    /// writes and does not auto-refresh. Rebind after a version change before
+    /// building or updating an FTS index or querying uncovered rows. Fully
+    /// covered search needs no callback. Use a distinct FTS index name when
+    /// the key also has a scalar lookup index.
+    ///
+    /// Each key must identify immutable text. The callback receives up to
+    /// 2048 keys and must resolve every key from the matching source snapshot.
+    /// See [`lance::Dataset::with_fts_source`].
+    ///
+    /// ```
+    /// # use lancedb::{Table, index::Index};
+    /// # async fn build(table: Table) -> lancedb::Result<()> {
+    /// let ds = table.dataset().unwrap().get().await?;
+    /// let snapshot = ds.snapshot_identity().unwrap();
+    /// let table = table.with_fts_source("id", &snapshot, |keys| async move {
+    ///     Ok(keys.iter().flatten().map(|k| (k.to_owned(), format!("document {k}"))).collect())
+    /// }).await?;
+    /// table.create_index(&["id"], Index::FTS(Default::default()))
+    ///     .name("documents".into()).execute().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn with_fts_source<F, Fut>(
+        &self,
+        column: &str,
+        snapshot: &SnapshotIdentity,
+        lookup: F,
+    ) -> Result<Self>
+    where
+        F: Fn(StringArray) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = lance::Result<HashMap<String, String>>> + Send + 'static,
+    {
+        let native = self
+            .as_native()
+            .filter(|t| t.pushdown_operations.is_empty())
+            .ok_or_else(|| Error::NotSupported {
+                message: "external FTS sources require LanceDB Embedded without namespace pushdown"
+                    .into(),
+            })?;
+        let wrapper = native
+            .dataset
+            .map_snapshot(|ds| ds.with_fts_source(column, snapshot, lookup))
+            .await?;
+        Ok(Self {
+            inner: Arc::new(native.with_dataset(wrapper)),
+            ..self.clone()
+        })
+    }
+
     /// Create an index on the provided column(s).
     ///
     /// Indices are used to speed up searches and are often needed when the size of the table

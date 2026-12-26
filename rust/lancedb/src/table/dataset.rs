@@ -131,6 +131,22 @@ impl DatasetConsistencyWrapper {
         wrapper
     }
 
+    /// Capture dataset, branch and write permissions together. A callback bound
+    /// to this exact revision must never follow a background cache refresh.
+    pub(super) async fn map_snapshot(
+        &self,
+        bind: impl FnOnce(Dataset) -> lance::Result<Dataset>,
+    ) -> Result<Self> {
+        self.get().await?;
+        let mut state = self.state.lock()?.clone();
+        state.dataset = Arc::new(bind((*state.dataset).clone())?);
+        Ok(Self {
+            state: Arc::new(Mutex::new(state)),
+            consistency: ConsistencyMode::Lazy,
+            ..self.clone()
+        })
+    }
+
     /// Pin an independent handle to the visible snapshot, retaining the branch
     /// that `as_latest` will reattach to.
     pub async fn new_snapshot(&self, read_consistency_interval: Option<Duration>) -> Result<Self> {
