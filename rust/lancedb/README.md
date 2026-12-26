@@ -90,7 +90,7 @@ using the pinned chunk locations and check each file revision and UTF-8 range.
 The application owns this cross-table consistency check. Physical row addresses
 can change on compaction and must never serve as durable document keys.
 
-Use this fork for all FTS readers and writers of marked fields. Clients that
-ignore the marker may tokenize keys. External FTS does not support namespace
-pushdown, index-only fast search, FTS as a post-filter, or direct cursor
-reads of uncovered text. Ordinary SQL prefilters and hybrid RRF are supported.
+External FTS does not support MemWAL, namespace pushdown, index-only fast
+search, FTS as a post-filter, or direct cursor reads of uncovered text.
+Ordinary SQL prefilters (including `contains_tokens` on keys) and hybrid
+RRF are supported.
